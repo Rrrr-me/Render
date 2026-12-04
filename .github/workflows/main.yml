@@ -1,119 +1,162 @@
-name: Render Remotion Video
+name: Render Ash Drinker Remotion Video
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "What to run"
+        description: "What to render"
         type: choice
         default: full
         options:
-          - full      # final 1080x1920 video with sound
-          - draft     # half-size proof with sound, much faster
-          - stills    # one still in the middle of every cut (for STILLS_CHECKLIST.md), no video
+          - full      # full 1440x2560 video with sound + captioned version
+          - draft     # 540x960 proof with sound + captioned version
+          - stills    # 25 full-pipeline review stills; no video
       zip:
-        description: "Project zip in the repo root (leave as is)"
-        default: roman-toothpaste-project.zip
+        description: "Project ZIP in the repository root"
+        type: string
+        default: ash-drinker-short-github.zip
+        required: true
 
 jobs:
   render:
     runs-on: ubuntu-latest
     timeout-minutes: 355
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip project
+      - name: Find and extract project
+        id: locate
+        env:
+          PROJECT_ZIP: ${{ inputs.zip }}
         run: |
-          if [ -f "${{ inputs.zip }}" ]; then unzip -o "${{ inputs.zip }}" -d project; else mkdir -p project && cp -r . project/ ; fi
-          # the folder that contains package.json (the zip's top folder is "roman")
-          DIR=$(dirname "$(find project -name package.json -not -path '*/node_modules/*' | head -n 1)")
-          echo "PROJECT_DIR=$DIR" >> $GITHUB_ENV
+          set -euo pipefail
+          if [ -f "$PROJECT_ZIP" ]; then
+            mkdir -p project
+            unzip -q "$PROJECT_ZIP" -d project
+            SEARCH_ROOT="$GITHUB_WORKSPACE/project"
+          else
+            echo "ZIP '$PROJECT_ZIP' was not found; searching the repository root for package.json."
+            SEARCH_ROOT="$GITHUB_WORKSPACE"
+          fi
+
+          PACKAGE_JSON="$(find "$SEARCH_ROOT" -type f -name package.json \
+            -not -path '*/node_modules/*' -print -quit)"
+          if [ -z "$PACKAGE_JSON" ]; then
+            echo "ERROR: Could not find the Remotion project's package.json."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using project directory: $PROJECT_DIR"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Setup Python (soundtrack + checks)
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: System libraries (ffmpeg + Chrome)
+      - name: Install system libraries (FFmpeg + Remotion browser)
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libnss3 libdbus-1-3 libatk1.0-0 libgbm-dev \
-            libasound2t64 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 \
-            libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2
+          sudo apt-get install -y \
+            ffmpeg \
+            fonts-liberation \
+            libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 \
+            libgbm-dev libasound2t64 libxrandr2 libxkbcommon-dev \
+            libxfixes3 libxcomposite1 libxdamage1 libpango-1.0-0 \
+            libcairo2 libcups2 libxss1 libxtst6 libxshmfence1
           ffmpeg -version | head -n 1
+          FILTERS="$(ffmpeg -filters 2>/dev/null)"
+          printf '%s\n' "$FILTERS" | grep -q subtitles
 
-      - name: Install dependencies
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Install project dependencies
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          npm install --no-audit --no-fund
-          pip install numpy scipy
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          python -m pip install --disable-pip-version-check numpy scipy
 
-      - name: Build soundtrack (music + SFX + voice/voice.wav if it is in the zip)
+      - name: Build soundtrack (music + SFX + voice)
         if: ${{ inputs.mode != 'stills' }}
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: python3 audio/mix.py
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 audio/build_audio.py
 
-      - name: Checks (type-check + timing vs words.json + audio length)
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: TypeScript and timing/audio checks
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          if [ "${{ inputs.mode }}" = "stills" ]; then npm run typecheck && python3 tools/check_timing.py; else npm run check; fi
+          set -euo pipefail
+          npm run typecheck
+          npm run check
 
       - name: Download Remotion browser
-        working-directory: ${{ env.PROJECT_DIR }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: npx remotion browser ensure
 
-      - name: Render stills
+      # ---------- STILLS ----------
+      - name: Render review stills
         if: ${{ inputs.mode == 'stills' }}
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          GL: swangle
-          SCALE: "0.4"
-        run: node tools/stills.mjs
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: npm run stills
 
       # ---------- DRAFT ----------
-      - name: Render draft video (half size, silent)
+      - name: Render draft video (540x960, silent)
         if: ${{ inputs.mode == 'draft' }}
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: npx remotion render src/index.ts RomanShort out/silent-draft.mp4 --gl=swangle --concurrency=4 --scale=0.5 --crf=26 --timeout=900000
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          npx remotion render src/index.ts AshShort out/draft_silent.mp4
+          --codec h264 --crf 26 --scale 0.5 --concurrency 4
+          --gl=angle --timeout=900000
 
-      - name: Add sound to draft
+      - name: Add soundtrack and captions to draft
         if: ${{ inputs.mode == 'draft' }}
-        working-directory: ${{ env.PROJECT_DIR }}
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          ffmpeg -y -i out/silent-draft.mp4 -i audio/mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest out/roman-toothpaste-draft.mp4 \
-            && rm out/silent-draft.mp4
+          set -euo pipefail
+          python3 scripts/finish.py out/draft_silent.mp4
+          mv out/final_voice.mp4 out/ash-drinker-draft.mp4
+          mv out/final_captioned.mp4 out/ash-drinker-draft-captioned.mp4
 
       # ---------- FULL ----------
-      - name: Render video (silent)
+      - name: Render full video (1440x2560, silent)
         if: ${{ inputs.mode == 'full' }}
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: npx remotion render src/index.ts RomanShort out/silent.mp4 --gl=swangle --concurrency=4 --crf=16 --timeout=900000
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          npx remotion render src/index.ts AshShort out/final_silent.mp4
+          --codec h264 --crf 16 --scale 1.3333 --concurrency 4
+          --gl=angle --timeout=900000
 
-      - name: Save silent video immediately (safety copy)
+      - name: Save silent full render (safety copy)
         if: ${{ always() && inputs.mode == 'full' }}
         uses: actions/upload-artifact@v4
         with:
-          name: silent-video
-          path: ${{ env.PROJECT_DIR }}/out/silent.mp4
+          name: ash-drinker-silent-safety-copy
+          path: ${{ steps.locate.outputs.project_dir }}/out/final_silent.mp4
           if-no-files-found: ignore
+          retention-days: 7
 
-      - name: Add sound
+      - name: Add soundtrack and create captioned version
         if: ${{ inputs.mode == 'full' }}
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          ffmpeg -y -i out/silent.mp4 -i audio/mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -shortest out/roman-toothpaste.mp4 \
-            && rm out/silent.mp4
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/finish.py
 
-      - name: Upload result
+      - name: Upload render outputs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: remotion-${{ inputs.mode }}
-          path: ${{ env.PROJECT_DIR }}/out/
+          name: ash-drinker-${{ inputs.mode }}
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/out/*.mp4
+            ${{ steps.locate.outputs.project_dir }}/out/*.srt
+            ${{ steps.locate.outputs.project_dir }}/out/*.md
+            ${{ steps.locate.outputs.project_dir }}/out/stills/*.png
+            ${{ steps.locate.outputs.project_dir }}/STILLS_CHECKLIST.md
           if-no-files-found: ignore
+          retention-days: 14

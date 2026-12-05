@@ -8,8 +8,8 @@ on:
         type: choice
         default: full
         options:
-          - full      # final 1440x2560 video with sound and captioned version
-          - draft     # half-size proof with sound and captioned version
+          - full      # final 1080x1920 video with sound and captions
+          - draft     # half-size proof with sound and captions, much faster
           - stills    # 25 review stills, no video
       zip:
         description: "Project zip in the repo root (leave as is)"
@@ -26,6 +26,7 @@ jobs:
       - name: Unzip project
         run: |
           if [ -f "${{ inputs.zip }}" ]; then unzip -o "${{ inputs.zip }}" -d project; else mkdir -p project && cp -r . project/ ; fi
+          # Find the folder containing the Ash Drinker package.json.
           DIR=$(dirname "$(find project -name package.json -not -path '*/node_modules/*' | head -n 1)")
           echo "PROJECT_DIR=$DIR" >> $GITHUB_ENV
 
@@ -58,9 +59,10 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: python3 audio/build_audio.py
 
-      - name: Checks (type-check + timing)
+      - name: Checks (type-check + timing vs words and audio)
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npm run typecheck && npm run check
+        run: |
+          if [ "${{ inputs.mode }}" = "stills" ]; then npm run typecheck && npm run check; else npm run typecheck && npm run check; fi
 
       - name: Download Remotion browser
         working-directory: ${{ env.PROJECT_DIR }}
@@ -76,7 +78,7 @@ jobs:
       - name: Render draft video (half size, silent)
         if: ${{ inputs.mode == 'draft' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npx remotion render src/index.ts AshShort out/draft_silent.mp4 --codec=h264 --gl=swangle --concurrency=4 --scale=0.5 --crf=26 --timeout=900000
+        run: npx remotion render src/index.ts AshShort out/draft_silent.mp4 --codec=h264 --gl=swangle --concurrency=2 --scale=0.5 --crf=26 --timeout=900000
 
       - name: Add sound and captions to draft
         if: ${{ inputs.mode == 'draft' }}
@@ -87,10 +89,10 @@ jobs:
           mv out/final_captioned.mp4 out/ash-drinker-draft-captioned.mp4
 
       # ---------- FULL ----------
-      - name: Render video (silent)
+      - name: Render video (silent, native 1080x1920)
         if: ${{ inputs.mode == 'full' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npx remotion render src/index.ts AshShort out/final_silent.mp4 --codec=h264 --gl=swangle --concurrency=4 --scale=1.3333333333333333 --crf=16 --timeout=900000
+        run: npx remotion render src/index.ts AshShort out/final_silent.mp4 --codec=h264 --gl=swangle --concurrency=2 --scale=1 --crf=16 --timeout=900000
 
       - name: Save silent video immediately (safety copy)
         if: ${{ always() && inputs.mode == 'full' }}

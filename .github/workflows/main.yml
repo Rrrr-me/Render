@@ -1,4 +1,4 @@
-name: Render Ash Drinker Remotion Video
+name: Render Remotion Video
 
 on:
   workflow_dispatch:
@@ -8,12 +8,12 @@ on:
         type: choice
         default: full
         options:
-          - full      # final 1080x1920 video with sound and captions
-          - draft     # half-size proof with sound and captions, much faster
-          - stills    # 25 review stills, no video
+          - full      # final 1080x1920 video with sound
+          - draft     # half-size proof with sound, much faster
+          - stills    # one still in the middle of every cut (for STILLS_CHECKLIST.md), no video
       zip:
         description: "Project zip in the repo root (leave as is)"
-        default: ash-drinker-short-github.zip
+        default: roman-toothpaste-project.zip
 
 jobs:
   render:
@@ -26,9 +26,13 @@ jobs:
       - name: Unzip project
         run: |
           if [ -f "${{ inputs.zip }}" ]; then unzip -o "${{ inputs.zip }}" -d project; else mkdir -p project && cp -r . project/ ; fi
-          # Find the folder containing the Ash Drinker package.json.
+          # the folder that contains package.json (the zip's top folder is "roman")
           DIR=$(dirname "$(find project -name package.json -not -path '*/node_modules/*' | head -n 1)")
           echo "PROJECT_DIR=$DIR" >> $GITHUB_ENV
+          # render threads: all cores, but never more than 4 (each one runs a full 3D scene in software GL)
+          C=$(nproc); [ "$C" -gt 4 ] && C=4
+          echo "RENDER_CONCURRENCY=$C" >> $GITHUB_ENV
+          echo "cores=$(nproc) -> concurrency $C"; free -g | head -n 2
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -54,63 +58,66 @@ jobs:
           npm install --no-audit --no-fund
           pip install numpy scipy
 
-      - name: Build soundtrack (music + SFX + voice)
+      - name: Build soundtrack (music + SFX + voice/voice.wav if it is in the zip)
         if: ${{ inputs.mode != 'stills' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: python3 audio/build_audio.py
+        run: python3 audio/mix.py
 
-      - name: Checks (type-check + timing vs words and audio)
+      - name: Checks (type-check + timing vs words.json + audio length)
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          if [ "${{ inputs.mode }}" = "stills" ]; then npm run typecheck && npm run check; else npm run typecheck && npm run check; fi
+          if [ "${{ inputs.mode }}" = "stills" ]; then npm run typecheck && python3 tools/check_timing.py; else npm run check; fi
 
       - name: Download Remotion browser
         working-directory: ${{ env.PROJECT_DIR }}
         run: npx remotion browser ensure
 
-      # ---------- STILLS ----------
       - name: Render stills
         if: ${{ inputs.mode == 'stills' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npm run stills
+        env:
+          GL: swangle
+          SCALE: "0.4"
+        run: node tools/stills.mjs
 
       # ---------- DRAFT ----------
       - name: Render draft video (half size, silent)
         if: ${{ inputs.mode == 'draft' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npx remotion render src/index.ts AshShort out/draft_silent.mp4 --codec=h264 --gl=swangle --concurrency=2 --scale=0.5 --crf=26 --timeout=900000
+        run: npx remotion render src/index.ts RomanShort out/silent-draft.mp4 --gl=swangle --concurrency=${{ env.RENDER_CONCURRENCY }} --scale=0.5 --crf=26 --timeout=900000
 
-      - name: Add sound and captions to draft
+      - name: Add sound to draft
         if: ${{ inputs.mode == 'draft' }}
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          python3 scripts/finish.py out/draft_silent.mp4
-          mv out/final_voice.mp4 out/ash-drinker-draft.mp4
-          mv out/final_captioned.mp4 out/ash-drinker-draft-captioned.mp4
+          ffmpeg -y -i out/silent-draft.mp4 -i audio/mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest out/roman-toothpaste-draft.mp4 \
+            && rm out/silent-draft.mp4
 
       # ---------- FULL ----------
-      - name: Render video (silent, native 1080x1920)
+      - name: Render video (silent)
         if: ${{ inputs.mode == 'full' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npx remotion render src/index.ts AshShort out/final_silent.mp4 --codec=h264 --gl=swangle --concurrency=2 --scale=1 --crf=16 --timeout=900000
+        run: npx remotion render src/index.ts RomanShort out/silent.mp4 --gl=swangle --concurrency=${{ env.RENDER_CONCURRENCY }} --crf=16 --timeout=900000
 
       - name: Save silent video immediately (safety copy)
         if: ${{ always() && inputs.mode == 'full' }}
         uses: actions/upload-artifact@v4
         with:
           name: silent-video
-          path: ${{ env.PROJECT_DIR }}/out/final_silent.mp4
+          path: ${{ env.PROJECT_DIR }}/out/silent.mp4
           if-no-files-found: ignore
 
-      - name: Add sound and captions
+      - name: Add sound
         if: ${{ inputs.mode == 'full' }}
         working-directory: ${{ env.PROJECT_DIR }}
-        run: python3 scripts/finish.py
+        run: |
+          ffmpeg -y -i out/silent.mp4 -i audio/mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -shortest out/roman-toothpaste.mp4 \
+            && rm out/silent.mp4
 
       - name: Upload result
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: ash-drinker-${{ inputs.mode }}
+          name: remotion-${{ inputs.mode }}
           path: ${{ env.PROJECT_DIR }}/out/
           if-no-files-found: ignore
